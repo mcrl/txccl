@@ -1,0 +1,1 @@
+kernels/unicast_*.cpp originate from tenstorrent/tt-metal at a3a9fb4229a045ad9361b4e39ad854b491346ea9, tests/tt_metal/tt_fabric/benchmark/collectives/unicast/kernels (Apache-2.0). See LICENSE and NOTICE in this directory.
