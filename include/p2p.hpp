@@ -5,12 +5,12 @@
 namespace txccl {
 namespace dist = tt::tt_metal::distributed;
 
-// Reusable blocking transfer between ranks (0,0) and (0,1) on a 2D Fabric mesh.
+// Reusable blocking transfer between the first two row-major ranks on a 2D Fabric mesh.
 // Keep the mesh open and serialize calls until this object is destroyed.
 class Transfer {
 public:
     Transfer(std::shared_ptr<dist::MeshBuffer> input, std::shared_ptr<dist::MeshBuffer> output,
-             unsigned source_column = 0);
+             unsigned source_rank = 0);
     void run();
 
 private:
