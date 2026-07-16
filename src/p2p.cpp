@@ -23,19 +23,21 @@ void connect(Mesh& mesh, const fabric::FabricNodeId& src, const fabric::FabricNo
 }
 
 Transfer::Transfer(std::shared_ptr<dist::MeshBuffer> input, std::shared_ptr<dist::MeshBuffer> output,
-                   unsigned source_column) : input_(std::move(input)), output_(std::move(output)) {
-    if (!input_ || !output_ || input_->device() != output_->device() || source_column > 1)
+                   unsigned source_rank) : input_(std::move(input)), output_(std::move(output)) {
+    if (!input_ || !output_ || input_->device() != output_->device() || source_rank > 1)
         throw std::invalid_argument("invalid buffers or source");
     auto& mesh = *input_->device();
-    if (mesh.shape().dims() != 2 || mesh.shape()[1] < 2 || fabric::GetFabricConfig() != fabric::FabricConfig::FABRIC_2D)
-        throw std::invalid_argument("requires at least two columns in FABRIC_2D");
+    if (mesh.shape().dims() != 2 || mesh.shape().mesh_size() < 2 || fabric::GetFabricConfig() != fabric::FabricConfig::FABRIC_2D)
+        throw std::invalid_argument("requires at least two ranks in FABRIC_2D");
     const uint32_t page = input_->page_size();
     if (!page || page % 64 || page > fabric::get_tt_fabric_max_payload_size_bytes() ||
         page != output_->page_size() || !input_->device_local_size() || input_->device_local_size() % page ||
         output_->device_local_size() != input_->device_local_size())
         throw std::invalid_argument("expected matching whole, 64-byte aligned Fabric pages");
     const uint32_t pages = input_->num_pages();
-    const dist::MeshCoordinate src(0, source_column), dst(0, 1 - source_column);
+    const auto cols = mesh.shape()[1];
+    const dist::MeshCoordinate src(source_rank / cols, source_rank % cols);
+    const dist::MeshCoordinate dst((1 - source_rank) / cols, (1 - source_rank) % cols);
     const CoreCoord core{0, 0};
     const auto xy = mesh.worker_core_from_logical_core(core);
     auto cores = CoreRangeSet(CoreRange(core, core));
