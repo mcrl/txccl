@@ -9,13 +9,16 @@ python="${PYTHON:-python3}"
 case "${1:-}" in
     wh) cols=1 ;;
     bh) cols=2 ;;
-    *) echo "usage: $0 wh|bh [txccl|moreh|both] [page_bytes]" >&2; exit 2 ;;
+    *) echo "usage: $0 wh|bh [txccl|reverse|moreh|both] [page_bytes]" >&2; exit 2 ;;
 esac
 mode=${2:-txccl}
 page=${3:-4096}
-[[ $mode == txccl || $mode == moreh || $mode == both ]] || exit 2
+[[ $mode == reverse || $mode == txccl || $mode == moreh || $mode == both ]] || exit 2
 [[ $page == 4096 || $page == 32768 ]] || exit 2
 exec "$python" -u -m tt_lock timeout 300 bash -ec '
+    if [[ $1 == reverse ]]; then
+        exec build/p2p_bench "$2" 5 1 "$3"
+    fi
     if [[ $1 != moreh ]]; then
         build/p2p_bench "$2" 5 0 "$3"
     fi
