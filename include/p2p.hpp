@@ -14,8 +14,10 @@ class Transfer {
     Transfer(std::shared_ptr<dist::MeshBuffer> input, std::shared_ptr<dist::MeshBuffer> output,
              unsigned source_rank, unsigned destination_rank);
     void run();
+    uint32_t link_count() const { return links_; }
 
   private:
+    uint32_t links_;
     std::shared_ptr<dist::MeshBuffer> input_, output_;
     std::optional<tt::tt_metal::GlobalSemaphore> done_;
     dist::MeshWorkload workload_;
