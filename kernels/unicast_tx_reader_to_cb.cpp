@@ -29,7 +29,9 @@ void kernel_main() {
     constexpr auto ta_args = TensorAccessorArgs<0>();
     constexpr uint32_t CTA_BASE = ta_args.next_compile_time_args_offset();
     constexpr bool SRC_IS_DRAM = get_compile_time_arg_val(CTA_BASE + 0) == 1;
-    constexpr uint32_t NUM_PAGES = get_compile_time_arg_val(CTA_BASE + 1);
+    // TXCCL: each link owns a disjoint interval of global pages.
+    const uint32_t begin = get_arg_val<uint32_t>(1);
+    const uint32_t NUM_PAGES = get_arg_val<uint32_t>(2);
     constexpr uint32_t PAGE_SIZE = get_compile_time_arg_val(CTA_BASE + 2);
     constexpr uint32_t CB_ID = tt::CBIndex::c_0;
 
@@ -54,7 +56,7 @@ void kernel_main() {
 
         // queue all reads for the group
         for (uint32_t i = 0; i < this_group; ++i) {
-            uint64_t src_noc = src_acc.get_noc_addr(sent + i);
+            uint64_t src_noc = src_acc.get_noc_addr(begin + sent + i);
             uint32_t l1_dst = l1_base + i * PAGE_SIZE;
             noc_async_read(src_noc, l1_dst, PAGE_SIZE);
         }
