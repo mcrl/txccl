@@ -35,7 +35,7 @@ using namespace tt::tt_fabric;
 void kernel_main() {
     constexpr auto ta_args = TensorAccessorArgs<0>();
     constexpr uint32_t CTA_BASE = ta_args.next_compile_time_args_offset();
-    constexpr uint32_t TOTAL_PAGES = get_compile_time_arg_val(CTA_BASE + 0);
+
     constexpr uint32_t PAGE_SIZE = get_compile_time_arg_val(CTA_BASE + 1);
     constexpr uint32_t CB_ID = tt::CBIndex::c_0;
 
@@ -46,6 +46,9 @@ void kernel_main() {
     const uint32_t rx_noc_x = get_arg_val<uint32_t>(idx++);
     const uint32_t rx_noc_y = get_arg_val<uint32_t>(idx++);
     const uint32_t sem_l1_addr = get_arg_val<uint32_t>(idx++);
+
+    const uint32_t begin = get_arg_val<uint32_t>(idx++);
+    const uint32_t TOTAL_PAGES = get_arg_val<uint32_t>(idx++);
 
     // Build a fabric send adapter from the runtime args that the host packed.
     // Needed before sending over fabric: binds this core to a specific routing/link.
@@ -73,7 +76,7 @@ void kernel_main() {
         // aligned packets. A local flush protects both header and CB reuse
         // without waiting for a round trip for every packet.
         constexpr uint32_t packet = 4096;
-        const uint64_t base = dst_acc.get_noc_addr(i, 0, 0);
+        const uint64_t base = dst_acc.get_noc_addr(begin + i, 0, 0);
         for (uint32_t offset = 0; offset < PAGE_SIZE; offset += packet) {
             const uint32_t remaining = PAGE_SIZE - offset;
             const uint32_t bytes = remaining < packet ? remaining : packet;

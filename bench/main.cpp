@@ -30,7 +30,7 @@ void measure(dist::MeshDevice &mesh, uint32_t bytes, uint32_t page, int samples,
             throw std::runtime_error("destination mismatch");
         if (i >= 0)
             std::cout << (from == 0 ? "txccl," : "reverse,") << bytes << ',' << page << ',' << i << ',' << ns
-                      << ',' << std::endl;
+                      << ',' << send.link_count() << std::endl;
     }
 }
 
@@ -44,6 +44,10 @@ int main(int argc, char **argv) {
     auto mesh =
         dist::MeshDevice::create(dist::MeshDeviceConfig(dist::MeshShape(2, argc > 4 ? std::stoi(argv[4]) : 2)));
     std::cerr << "payload limit " << tt::tt_fabric::get_tt_fabric_max_payload_size_bytes() << std::endl;
+    const unsigned cols = mesh->shape()[1];
+    auto *a = mesh->get_device(from / cols, from % cols);
+    auto *b = mesh->get_device((1 - from) / cols, (1 - from) % cols);
+    std::cerr << "physical " << a->id() << " -> " << b->id() << std::endl;
     for (unsigned mib : {1, 16, 256})
         measure(*mesh, mib << 20, page, count, from);
     mesh->close();
