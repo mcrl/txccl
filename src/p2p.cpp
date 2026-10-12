@@ -59,13 +59,19 @@ Transfer::Transfer(std::shared_ptr<dist::MeshBuffer> input, std::shared_ptr<dist
     const auto links = routes(mesh, origin, target);
     // The route list also includes the plane occupied by remote dispatch on N300.
     const size_t axis = src[0] == dst[0] ? 1 : 0;
-    const auto available = fabric::experimental::get_number_of_available_routing_planes(
+    const bool local = mesh.get_device(src[0], src[1])->is_mmio_capable() &&
+                       mesh.get_device(dst[0], dst[1])->is_mmio_capable();
+    const auto available = local ? links.size() : fabric::experimental::get_number_of_available_routing_planes(
         mesh, axis, src[1 - axis]);
     links_ = std::min<uint32_t>(pages, std::min(links.size(), available));
     if (!links_ || links_ > mesh.compute_with_storage_grid_size().x)
         throw std::runtime_error("no usable Fabric route or too few workers");
     const tt::tt_metal::CoreCoord core{0, 0};
-    const CoreRange workers(core, {links_ - 1, 0});
+    const auto grid = mesh.compute_with_storage_grid_size();
+    std::vector<tt::tt_metal::CoreCoord> positions;
+    for (uint32_t i = 0; i < links_; ++i)
+        positions.push_back({i * grid.x / links_, i * grid.y / links_});
+    const tt::tt_metal::CoreRangeSet workers(positions);
     const auto xy = mesh.worker_core_from_logical_core(core);
     auto cores = CoreRangeSet(CoreRange(core, core));
     [&]<class Mesh>(Mesh &device) {
@@ -98,7 +104,7 @@ Transfer::Transfer(std::shared_ptr<dist::MeshBuffer> input, std::shared_ptr<dist
                                                   .noc = NOC::RISCV_1_default,
                                                   .compile_args = write});
     for (uint32_t lane = 0; lane < links_; ++lane) {
-        const tt::tt_metal::CoreCoord worker{lane, 0};
+        const auto worker = positions[lane];
         const uint32_t begin = lane * (pages / links_) + std::min(lane, pages % links_);
         const uint32_t count = pages / links_ + (lane < pages % links_);
         SetRuntimeArgs(tx, reader, worker, {uint32_t(input_->address()), begin, count});
