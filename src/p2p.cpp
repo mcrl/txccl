@@ -1,8 +1,8 @@
-#include <cstdlib>
-#include <string_view>
-#include <algorithm>
 #include "p2p.hpp"
+#include <algorithm>
+#include <cstdlib>
 #include <stdexcept>
+#include <string_view>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-metalium/host_api.hpp>
 #include <tt-metalium/mesh_device.hpp>
@@ -14,8 +14,7 @@ using namespace tt::tt_metal;
 namespace fabric = tt::tt_fabric;
 
 // Older Metalium releases resolve connections in the default context.
-template <class Mesh, class Node>
-auto routes(Mesh &mesh, const Node &src, const Node &dst) {
+template <class Mesh, class Node> auto routes(Mesh &mesh, const Node &src, const Node &dst) {
     if constexpr (requires { fabric::get_forwarding_link_indices(mesh, src, dst); })
         return fabric::get_forwarding_link_indices(mesh, src, dst);
     else
@@ -65,8 +64,10 @@ Transfer::Transfer(std::shared_ptr<dist::MeshBuffer> input, std::shared_ptr<dist
                        mesh.get_device(dst[0], dst[1])->is_mmio_capable();
     const char *mode = std::getenv("TT_METAL_SLOW_DISPATCH_MODE");
     const bool slow = mode && std::string_view(mode) == "1";
-    const auto available = (local || slow) ? links.size() : fabric::experimental::get_number_of_available_routing_planes(
-        mesh, axis, src[1 - axis]);
+    const auto available =
+        (local || slow)
+            ? links.size()
+            : fabric::experimental::get_number_of_available_routing_planes(mesh, axis, src[1 - axis]);
     links_ = std::min<uint32_t>(pages, std::min(links.size(), available));
     if (!links_ || links_ > mesh.compute_with_storage_grid_size().x)
         throw std::runtime_error("no usable Fabric route or too few workers");
@@ -77,9 +78,9 @@ Transfer::Transfer(std::shared_ptr<dist::MeshBuffer> input, std::shared_ptr<dist
         positions.push_back({i * grid.x / links_, i * grid.y / links_});
     const tt::tt_metal::CoreRangeSet workers(positions);
     const auto xy = mesh.worker_core_from_logical_core(core);
-    auto cores = CoreRangeSet(CoreRange(core, core));
+    auto cores = tt::tt_metal::CoreRangeSet(tt::tt_metal::CoreRange(core, core));
     [&]<class Mesh>(Mesh &device) {
-        if constexpr (std::is_constructible_v<GlobalSemaphore, Mesh &, CoreRangeSet, uint32_t>)
+        if constexpr (std::is_constructible_v<GlobalSemaphore, Mesh &, tt::tt_metal::CoreRangeSet, uint32_t>)
             done_.emplace(device, cores, 0);
         else
             done_.emplace(&device, cores, 0);
@@ -107,14 +108,21 @@ Transfer::Transfer(std::shared_ptr<dist::MeshBuffer> input, std::shared_ptr<dist
                                DataMovementConfig{.processor = DataMovementProcessor::RISCV_1,
                                                   .noc = NOC::RISCV_1_default,
                                                   .compile_args = write});
+    // On N300 the last router also services UMD. A slightly smaller share
+    // on that link reduced the tail time in the 256 MiB split sweep.
+    const auto boundary = [&](uint32_t lane) -> uint32_t {
+        if (slow && !local && links_ == 2 && lane == 1)
+            return (uint64_t(pages) * 52 + 50) / 100;
+        return lane * (pages / links_) + std::min(lane, pages % links_);
+    };
     for (uint32_t lane = 0; lane < links_; ++lane) {
         const auto worker = positions[lane];
-        const uint32_t begin = lane * (pages / links_) + std::min(lane, pages % links_);
-        const uint32_t count = pages / links_ + (lane < pages % links_);
+        const uint32_t begin = boundary(lane);
+        const uint32_t count = boundary(lane + 1) - begin;
         SetRuntimeArgs(tx, reader, worker, {uint32_t(input_->address()), begin, count});
         std::vector<uint32_t> args{
             uint32_t(output_->address()), *target.mesh_id, target.chip_id, uint32_t(xy.x), uint32_t(xy.y),
-            uint32_t(done_->address()), begin, count};
+            uint32_t(done_->address()),   begin,           count};
         connect(mesh, origin, target, links[lane], tx, worker, args);
         SetRuntimeArgs(tx, writer, worker, args);
     }
