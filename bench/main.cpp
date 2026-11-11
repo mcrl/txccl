@@ -4,6 +4,7 @@
 #include <numeric>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-metalium/mesh_device.hpp>
+#include <tt-metalium/tt_metal.hpp>
 
 namespace dist = txccl::dist;
 using Clock = std::chrono::steady_clock;
@@ -16,16 +17,23 @@ void measure(dist::MeshDevice &mesh, uint32_t bytes, uint32_t page, int samples,
         return dist::MeshBuffer::create(dist::ReplicatedBufferConfig{.size = bytes}, config, &mesh);
     };
     auto input = make(), output = make();
-    txccl::Transfer send(input, output, from, 1 - from);
+    const bool resident = cols == 1;
+    const dist::MeshCoordinate src(from / cols, from % cols), dst((1 - from) / cols, (1 - from) % cols);
+    txccl::Transfer send(input, output, from, 1 - from, resident);
     std::vector<uint32_t> expected(bytes / 4), actual(bytes / 4);
     for (int i = -2; i < samples; ++i) {
         std::iota(expected.begin(), expected.end(), (i + 3) * 0x9e3779b9u);
-        dist::WriteShard(queue, input, expected, dist::MeshCoordinate(from / cols, from % cols), true);
+        if (resident)
+            tt::tt_metal::detail::WriteToBuffer(*input->get_device_buffer(src), expected);
+        else
+            dist::WriteShard(queue, input, expected, src, true);
         const auto start = Clock::now();
         send.run();
         const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
-        dist::ReadShard(queue, actual, output, dist::MeshCoordinate((1 - from) / cols, (1 - from) % cols),
-                        true);
+        if (resident)
+            tt::tt_metal::detail::ReadFromBuffer(*output->get_device_buffer(dst), actual);
+        else
+            dist::ReadShard(queue, actual, output, dst, true);
         if (expected != actual)
             throw std::runtime_error("destination mismatch");
         if (i >= 0)

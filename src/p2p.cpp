@@ -1,8 +1,10 @@
 #include "p2p.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-metalium/host_api.hpp>
 #include <tt-metalium/mesh_device.hpp>
@@ -31,7 +33,7 @@ void connect(Mesh &mesh, const Node &src, const Node &dst, uint32_t link, Progra
 }
 
 Transfer::Transfer(std::shared_ptr<dist::MeshBuffer> input, std::shared_ptr<dist::MeshBuffer> output,
-                   unsigned source_rank, unsigned destination_rank)
+                   unsigned source_rank, unsigned destination_rank, bool resident)
     : input_(std::move(input)), output_(std::move(output)) {
     if (!input_ || !output_ || input_->device() != output_->device() || source_rank == destination_rank)
         throw std::invalid_argument("invalid buffers or source");
@@ -64,6 +66,8 @@ Transfer::Transfer(std::shared_ptr<dist::MeshBuffer> input, std::shared_ptr<dist
                        mesh.get_device(dst[0], dst[1])->is_mmio_capable();
     const char *mode = std::getenv("TT_METAL_SLOW_DISPATCH_MODE");
     const bool slow = mode && std::string_view(mode) == "1";
+    if (resident && !slow)
+        throw std::invalid_argument("resident senders require TT_METAL_SLOW_DISPATCH_MODE=1");
     const auto available =
         (local || slow)
             ? links.size()
@@ -78,19 +82,25 @@ Transfer::Transfer(std::shared_ptr<dist::MeshBuffer> input, std::shared_ptr<dist
         positions.push_back({i * grid.x / links_, i * grid.y / links_});
     const tt::tt_metal::CoreRangeSet workers(positions);
     const auto xy = mesh.worker_core_from_logical_core(core);
-    auto cores = tt::tt_metal::CoreRangeSet(tt::tt_metal::CoreRange(core, core));
+    auto cores = workers;
     [&]<class Mesh>(Mesh &device) {
         if constexpr (std::is_constructible_v<GlobalSemaphore, Mesh &, tt::tt_metal::CoreRangeSet, uint32_t>)
             done_.emplace(device, cores, 0);
         else
             done_.emplace(&device, cores, 0);
     }(mesh);
-    auto rx = CreateProgram();
-    auto wait = CreateKernel(
-        rx, KERNELS "unicast_rx.cpp", core,
-        DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
-    SetRuntimeArgs(rx, wait, core, {uint32_t(done_->address()), links_});
-    workload_.add_program(dist::MeshCoordinateRange(dst), std::move(rx));
+    if (resident) {
+        sender_ = mesh.get_device(src[0], src[1]);
+        receiver_ = mesh.get_device(dst[0], dst[1]);
+        positions_ = positions;
+    } else {
+        auto rx = CreateProgram();
+        auto wait = CreateKernel(
+            rx, KERNELS "unicast_rx.cpp", core,
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
+        SetRuntimeArgs(rx, wait, core, {uint32_t(done_->address()), links_});
+        workload_.add_program(dist::MeshCoordinateRange(dst), std::move(rx));
+    }
 
     auto tx = CreateProgram();
     CircularBufferConfig cb(8 * page, {{0, tt::DataFormat::RawUInt32}});
@@ -111,23 +121,64 @@ Transfer::Transfer(std::shared_ptr<dist::MeshBuffer> input, std::shared_ptr<dist
     // On N300 the last router also services UMD. A slightly smaller share
     // on that link reduced the tail time in the 256 MiB split sweep.
     const auto boundary = [&](uint32_t lane) -> uint32_t {
-        if (slow && !local && links_ == 2 && lane == 1)
-            return (uint64_t(pages) * 52 + 50) / 100;
+        if (slow && !local && links_ == 2 && lane == 1) {
+            // Align repeated transfers to full four-page reader groups.
+            const uint32_t unit = pages >= 8 && pages % 4 == 0 ? 4 : 1;
+            return ((uint64_t(pages / unit) * 52 + 50) / 100) * unit;
+        }
         return lane * (pages / links_) + std::min(lane, pages % links_);
     };
+    const uint32_t command = resident ? uint32_t(done_->address()) : 0;
     for (uint32_t lane = 0; lane < links_; ++lane) {
         const auto worker = positions[lane];
         const uint32_t begin = boundary(lane);
         const uint32_t count = boundary(lane + 1) - begin;
-        SetRuntimeArgs(tx, reader, worker, {uint32_t(input_->address()), begin, count});
+        SetRuntimeArgs(tx, reader, worker, {uint32_t(input_->address()), begin, count, command});
         std::vector<uint32_t> args{
             uint32_t(output_->address()), *target.mesh_id, target.chip_id, uint32_t(xy.x), uint32_t(xy.y),
-            uint32_t(done_->address()),   begin,           count};
+            uint32_t(done_->address()),   begin,           count,          command};
         connect(mesh, origin, target, links[lane], tx, worker, args);
         SetRuntimeArgs(tx, writer, worker, args);
     }
     workload_.add_program(dist::MeshCoordinateRange(src), std::move(tx));
 }
 
-void Transfer::run() { dist::EnqueueMeshWorkload(input_->device()->mesh_command_queue(), workload_, true); }
+// The same symmetric L1 allocation holds per-worker commands on the sender
+// and the count of completed links on the receiver.
+void Transfer::signal(uint32_t command) {
+    std::vector<uint32_t> value{command};
+    for (auto core : positions_)
+        tt::tt_metal::detail::WriteToDeviceL1(sender_, core, done_->address(), value);
+}
+
+Transfer::~Transfer() {
+    if (epoch_) {
+        signal(3);
+        dist::Finish(input_->device()->mesh_command_queue());
+    }
+}
+
+void Transfer::run() {
+    auto &queue = input_->device()->mesh_command_queue();
+    if (!sender_) {
+        dist::EnqueueMeshWorkload(queue, workload_, true);
+        return;
+    }
+    if (!epoch_)
+        dist::EnqueueMeshWorkload(queue, workload_, false);
+    epoch_ = epoch_ == 1 ? 2 : 1;
+    signal(epoch_);
+    std::vector<uint32_t> count(1);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    do {
+        if (std::chrono::steady_clock::now() > deadline)
+            throw std::runtime_error("timeout waiting for Fabric completion");
+        tt::tt_metal::detail::ReadFromDeviceL1(receiver_, {0, 0}, done_->address(), 4, count);
+        if (count[0] == links_)
+            break;
+        std::this_thread::sleep_for(std::chrono::microseconds(20));
+    } while (true);
+    count[0] = 0;
+    tt::tt_metal::detail::WriteToDeviceL1(receiver_, {0, 0}, done_->address(), count);
+}
 } // namespace txccl
