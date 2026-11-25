@@ -158,16 +158,23 @@ Transfer::~Transfer() {
     }
 }
 
-void Transfer::run() {
+void Transfer::start() {
     auto &queue = input_->device()->mesh_command_queue();
     if (!sender_) {
-        dist::EnqueueMeshWorkload(queue, workload_, true);
+        dist::EnqueueMeshWorkload(queue, workload_, false);
         return;
     }
     if (!epoch_)
         dist::EnqueueMeshWorkload(queue, workload_, false);
     epoch_ = epoch_ == 1 ? 2 : 1;
     signal(epoch_);
+}
+
+void Transfer::finish() {
+    if (!sender_) {
+        dist::Finish(input_->device()->mesh_command_queue());
+        return;
+    }
     std::vector<uint32_t> count(1);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     do {
@@ -180,5 +187,67 @@ void Transfer::run() {
     } while (true);
     count[0] = 0;
     tt::tt_metal::detail::WriteToDeviceL1(receiver_, {0, 0}, done_->address(), count);
+}
+
+void Transfer::run() {
+    start();
+    finish();
+}
+
+Channel::Channel(unsigned source_rank, unsigned destination_rank, bool resident)
+    : source_(source_rank), destination_(destination_rank), resident_(resident) {
+    if (source_ == destination_)
+        throw std::invalid_argument("send and recv ranks must differ");
+}
+
+Channel::~Channel() {
+    if (state_ == State::active)
+        wait();
+}
+
+void Channel::send(std::shared_ptr<dist::MeshBuffer> input) {
+    post(State::sent, std::move(input));
+}
+
+void Channel::recv(std::shared_ptr<dist::MeshBuffer> output) {
+    post(State::received, std::move(output));
+}
+
+void Channel::post(State side, std::shared_ptr<dist::MeshBuffer> buffer) {
+    if (state_ == State::active)
+        throw std::logic_error("wait for the active transfer before posting another");
+    if (state_ == side)
+        throw std::logic_error("duplicate send or recv");
+    if (!buffer || !buffer->device())
+        throw std::invalid_argument("expected a device buffer");
+    const auto &shape = buffer->device()->shape();
+    if (source_ >= shape.mesh_size() || destination_ >= shape.mesh_size())
+        throw std::invalid_argument("rank outside the mesh");
+    if (state_ == State::idle) {
+        pending_ = std::move(buffer);
+        state_ = side;
+        return;
+    }
+
+    // Consume the pair before validation so a failed match can be retried.
+    state_ = State::idle;
+    auto input = std::move(pending_);
+    auto output = std::move(buffer);
+    if (side == State::sent)
+        std::swap(input, output);
+    if (!plan_ || input != plan_->input_ || output != plan_->output_) {
+        // Retire resident workers before allocating another semaphore on the queue.
+        plan_.reset();
+        plan_ = std::make_unique<Transfer>(std::move(input), std::move(output), source_, destination_, resident_);
+    }
+    plan_->start();
+    state_ = State::active;
+}
+
+void Channel::wait() {
+    if (state_ != State::active)
+        throw std::logic_error("wait requires a matched send and recv");
+    state_ = State::idle;
+    plan_->finish();
 }
 } // namespace txccl
