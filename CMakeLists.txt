@@ -8,3 +8,6 @@ target_include_directories(txccl PUBLIC include)
 target_compile_definitions(txccl PRIVATE KERNELS="${CMAKE_CURRENT_SOURCE_DIR}/kernels/")
 add_executable(p2p_bench bench/main.cpp)
 target_link_libraries(p2p_bench PRIVATE txccl)
+
+add_executable(channel_test bench/channel_test.cpp)
+target_link_libraries(channel_test PRIVATE txccl)
