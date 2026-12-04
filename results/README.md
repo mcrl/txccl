@@ -20,21 +20,21 @@ The vulcanus SDK is built from the node's existing Moreh fork. TXCCL uses Metali
 
 ## Final sweep
 
-Source revision `e2589fd`. Each case has two warmups and five samples. Input staging and verification are outside the timer. Each iteration has a new payload and a full destination comparison. All runs use tt-lock. [Wormhole samples](wh.csv) · [Blackhole samples](bh.csv)
+Channel benchmark revision `0deeb32`. The timed sequence was `recv(output)`, `send(input)`, then `wait()`. On both machines the separate 17-page channel test passed with both posting orders, duplicate and unmatched call checks, changed buffers, automatic completion on destruction and the legacy blocking API. Each case has two warmups and five samples. Input staging and verification are outside the timer. Each iteration has a new payload and a full destination comparison. All runs use tt-lock. [Wormhole samples](wh.csv) · [Blackhole samples](bh.csv)
 
 All eight 256 MiB cases passed the 80% threshold. The 1 and 16 MiB cases fell below it. The timing includes submission and completion overhead. Each cell gives median-based throughput in GB/s and percent of the chip pair's one-way line rate. The CSV direction labels are `txccl` for 0 → 1 and `reverse` for 1 → 0.
 
 | Device | MiB | Page KiB | 0 → 1 | 1 → 0 |
 |---|---:|---:|---:|---:|
-| Wormhole | 256 | 32 | 21.32 (85.29%) | 21.57 (86.26%) |
-| Wormhole | 256 | 4 | 21.32 (85.27%) | 21.58 (86.30%) |
-| Wormhole | 16 | 32 | 14.98 (59.92%) | 13.63 (54.51%) |
-| Wormhole | 16 | 4 | 15.25 (61.00%) | 13.53 (54.11%) |
-| Wormhole | 1 | 32 | 2.54 (10.14%) | 1.57 (6.29%) |
-| Wormhole | 1 | 4 | 2.70 (10.82%) | 1.69 (6.76%) |
-| Blackhole | 256 | 32 | 89.38 (89.38%) | 88.64 (88.64%) |
-| Blackhole | 256 | 4 | 88.63 (88.63%) | 84.23 (84.23%) |
-| Blackhole | 16 | 32 | 64.13 (64.13%) | 34.85 (34.85%) |
-| Blackhole | 16 | 4 | 39.87 (39.87%) | 23.20 (23.20%) |
-| Blackhole | 1 | 32 | 5.29 (5.29%) | 3.05 (3.05%) |
-| Blackhole | 1 | 4 | 5.12 (5.12%) | 3.21 (3.21%) |
+| Wormhole | 256 | 32 | 21.32 (85.30%) | 21.42 (85.66%) |
+| Wormhole | 256 | 4 | 21.35 (85.38%) | 21.57 (86.29%) |
+| Wormhole | 16 | 32 | 14.36 (57.45%) | 13.91 (55.65%) |
+| Wormhole | 16 | 4 | 15.70 (62.79%) | 13.92 (55.68%) |
+| Wormhole | 1 | 32 | 2.83 (11.32%) | 1.59 (6.38%) |
+| Wormhole | 1 | 4 | 2.64 (10.56%) | 1.57 (6.28%) |
+| Blackhole | 256 | 32 | 84.21 (84.21%) | 85.37 (85.37%) |
+| Blackhole | 256 | 4 | 85.88 (85.88%) | 83.97 (83.97%) |
+| Blackhole | 16 | 32 | 23.20 (23.20%) | 24.05 (24.05%) |
+| Blackhole | 16 | 4 | 22.17 (22.17%) | 24.27 (24.27%) |
+| Blackhole | 1 | 32 | 3.65 (3.65%) | 3.30 (3.30%) |
+| Blackhole | 1 | 4 | 3.53 (3.53%) | 3.32 (3.32%) |
