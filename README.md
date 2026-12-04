@@ -3,19 +3,32 @@ Thunder Research Group's Collective Communication Library for xPU
 
 ## Tenstorrent point-to-point transfer
 
-`txccl::Transfer` copies one rank's interleaved DRAM buffer to another rank on the same 2D Fabric mesh. Rank numbers are row-major. Each forwarding link gets a separate sender worker and a contiguous range of DRAM pages. The sender streams up to 4096 bytes per packet and flushes local writes before reusing its packet header. Each worker sends an ordered atomic increment after its last payload. The blocking call returns after all links signal completion.
+Use one `txccl::Channel` per directed rank pair. One host controls both ranks of the same 2D Fabric mesh. Ranks are numbered in row-major order.
 
 ```cpp
 #include "p2p.hpp"
 
-// On an open FABRIC_2D mesh, input and output are shared_ptr<MeshBuffer>.
-txccl::Transfer copy(input, output, 0, 1);
-copy.run();
+// input and output are shared_ptr<MeshBuffer> on an open FABRIC_2D mesh.
+txccl::Channel channel(0, 1);  // rank 0 sends to rank 1
+channel.recv(output);
+channel.send(input);
+channel.wait();                // rank 1 can now use output
 ```
+
+- `send(input)` posts the source rank's DRAM buffer. `recv(output)` posts the destination rank's DRAM buffer. Either can come first. The first post retains its buffer. The second validates the pair and starts the transfer.
+- `wait()` completes one matched pair. Keep both buffers untouched until it returns. On the standard path this finishes the mesh command queue, including any earlier work. Reusing the same buffers reuses the compiled transfer. Changing either buffer rebuilds it.
+- Serialize calls on the host. A channel accepts one pair at a time. Duplicate posts, posting during an active transfer, and waiting on an incomplete pair raise `std::logic_error`. A rejected duplicate leaves the first post pending. Mismatched buffer sizes consume the pair and raise `std::invalid_argument`.
+- Keep the mesh open until the channel is destroyed. Destruction drops a lone post or drains a matched pair. Call `wait()` explicitly so completion failures surface at the call site.
+
+`txccl::Transfer(input, output, src, dst).run()` remains available for blocking copies.
+
+### Data path
+
+Each forwarding link gets a separate sender worker and a contiguous range of DRAM pages. The sender streams up to 4096 bytes per packet, flushes local writes before reusing the header and sends an ordered atomic increment after its last payload. Completion requires all links to signal.
 
 **Blackhole** uses the standard mesh enqueue above. Sender workers occupy different NoC rows and columns. A receiver kernel waits on a shared semaphore.
 
-**Wormhole N300** uses `TT_METAL_SLOW_DISPATCH_MODE=1` from process startup to free the second Ethernet link from fast dispatch. Pass `true` as the fifth constructor argument for resident operation. The first call launches the workers, subsequent calls alternate L1 command values and the host waits for the destination semaphore. Destruction signals shutdown and finishes the queue. The transfer owns the slow dispatch queue while resident. Use direct buffer I/O between calls as in [the benchmark](bench/main.cpp). Queue operations that wait for idle will block until the transfer is destroyed. Leave the dispatch mode unchanged throughout the process.
+**Wormhole N300** uses `TT_METAL_SLOW_DISPATCH_MODE=1` from process startup to free the second Ethernet link from fast dispatch. Use `txccl::Channel channel(0, 1, true)` for resident operation. The first matched pair launches the workers. Subsequent pairs alternate L1 command values and the host waits for the destination semaphore. Destruction signals shutdown and finishes the queue. The transfer owns the slow dispatch queue while resident. Use direct buffer I/O between calls as in [the benchmark](bench/main.cpp). Queue operations that wait for idle will block until the transfer is destroyed. Leave the dispatch mode unchanged throughout the process.
 
 Use replicated mesh buffers of equal nonzero local size, equal page size and a whole number of pages. Pages must be multiples of 64 bytes up to 32 KiB. The runtime must support at least 4096 payload bytes. Serialize calls, keep the mesh open and retain the kernel sources at their build-time location for JIT compilation. Tests cover directly connected ranks 0 and 1 in both directions.
 
@@ -50,6 +63,7 @@ export PYTHON="$HOME/miniconda3/envs/tt/bin/python"
 arch=wh
 export TT_VISIBLE_DEVICES=1
 # On vulcanus instead use arch=bh and export TT_VISIBLE_DEVICES=0,1,2,3
+bench/run.sh "$arch" test
 for page in 32768 4096; do
     for source_rank in 0 1; do
         bench/run.sh "$arch" "$source_rank" "$page"
@@ -59,6 +73,6 @@ python3 bench/peak.py "$arch" "build/$arch.log" --csv "build/$arch.csv"
 python3 bench/test_peak.py
 ```
 
-The sweep tests 1, 16 and 256 MiB. Each case runs two warmups and five timed calls. Every iteration changes the input and verifies every destination word. The timer spans the blocking transfer, excluding input staging and readback. The rate is payload bytes divided by median host nanoseconds in decimal GB/s. Both directions run separately. Full readback through slow dispatch can take several minutes for a sweep.
+The sweep tests 1, 16 and 256 MiB. Each case runs two warmups and five timed calls. Every iteration changes the input and verifies every destination word. The timer starts before `recv()` and includes `send()` and `wait()`. It excludes input staging and readback. The rate is payload bytes divided by median host nanoseconds in decimal GB/s. Both directions run separately. Full readback through slow dispatch can take several minutes for a sweep.
 
 The report shows utilization for every size. It requires all four **256 MiB** cases to reach 80% for the bulk bandwidth check. Smaller sizes show the effect of fixed submission and synchronization costs. Missing samples, duplicates, nonpositive times or a reduced link count invalidate the sweep. See [measurements and tuning](results/README.md).
