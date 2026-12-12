@@ -50,6 +50,8 @@ void kernel_main() {
     const uint32_t begin = get_arg_val<uint32_t>(idx++);
     const uint32_t TOTAL_PAGES = get_arg_val<uint32_t>(idx++);
 
+    const uint32_t command = get_arg_val<uint32_t>(idx++);
+
     // Build a fabric send adapter from the runtime args that the host packed.
     // Needed before sending over fabric: binds this core to a specific routing/link.
     auto sender = WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(idx);
@@ -68,39 +70,54 @@ void kernel_main() {
 
     const auto dst_acc = TensorAccessor(ta_args, /*bank_base=*/dst_base);
 
-    for (uint32_t i = 0; i < TOTAL_PAGES; ++i) {
-        cb_wait_front(CB_ID, 1);
-        const uint32_t src_l1_addr = get_read_ptr(CB_ID);
-
-        // TXCCL: keep the DRAM page layout, splitting large pages into
-        // aligned packets. A local flush protects both header and CB reuse
-        // without waiting for a round trip for every packet.
-        constexpr uint32_t packet = 4096;
-        const uint64_t base = dst_acc.get_noc_addr(begin + i, 0, 0);
-        for (uint32_t offset = 0; offset < PAGE_SIZE; offset += packet) {
-            const uint32_t remaining = PAGE_SIZE - offset;
-            const uint32_t bytes = remaining < packet ? remaining : packet;
-            sender.wait_for_empty_write_slot();
-            header->to_noc_unicast_write(NocUnicastCommandHeader{base + offset}, bytes);
-            sender.send_payload_without_header_non_blocking_from_address(src_l1_addr + offset, bytes);
-            sender.send_payload_flush_blocking_from_address((uint32_t)header, sizeof(PACKET_HEADER_TYPE));
+    // TXCCL: both RISC cores observe the same alternating command.
+    // No command address means a single normal mesh enqueue.
+    for (uint32_t epoch = 1; ; epoch = 3 - epoch) {
+        if (command) {
+            auto flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(command);
+            uint32_t value;
+            do {
+                invalidate_l1_cache();
+                value = *flag;
+                if (value == 3) break;
+            } while (value != epoch);
+            if (value == 3) break;
         }
-        cb_pop_front(CB_ID, 1);
+        for (uint32_t i = 0; i < TOTAL_PAGES; ++i) {
+            cb_wait_front(CB_ID, 1);
+            const uint32_t src_l1_addr = get_read_ptr(CB_ID);
+
+            // TXCCL: keep the DRAM page layout, splitting large pages into
+            // aligned packets. A local flush protects both header and CB reuse
+            // without waiting for a round trip for every packet.
+            constexpr uint32_t packet = 4096;
+            const uint64_t base = dst_acc.get_noc_addr(begin + i, 0, 0);
+            for (uint32_t offset = 0; offset < PAGE_SIZE; offset += packet) {
+                const uint32_t remaining = PAGE_SIZE - offset;
+                const uint32_t bytes = remaining < packet ? remaining : packet;
+                sender.wait_for_empty_write_slot();
+                header->to_noc_unicast_write(NocUnicastCommandHeader{base + offset}, bytes);
+                sender.send_payload_without_header_non_blocking_from_address(src_l1_addr + offset, bytes);
+                sender.send_payload_flush_blocking_from_address((uint32_t)header, sizeof(PACKET_HEADER_TYPE));
+            }
+            cb_pop_front(CB_ID, 1);
+        }
+
+        noc_async_writes_flushed();
+
+        // Final signal: bump receiver semaphore so the receiver kernel exits.
+        // In this benchmark we always have a completion semaphore.
+        ASSERT(sem_l1_addr != 0);
+
+        const uint64_t sem_noc = safe_get_noc_addr(rx_noc_x, rx_noc_y, sem_l1_addr, /*NOC_INDEX=*/0);
+
+        (void)fabric_set_unicast_route(mh, /*dst_dev_id=*/dst_dev_id, /*dst_mesh_id=*/dst_mesh_id);
+        header->to_noc_unicast_atomic_inc(NocUnicastAtomicIncCommandHeader(sem_noc, /*inc=*/1));
+
+        sender.wait_for_empty_write_slot();
+        sender.send_payload_flush_blocking_from_address((uint32_t)header, sizeof(PACKET_HEADER_TYPE));
+
+        if (!command) break;
     }
-
-    noc_async_writes_flushed();
-
-    // Final signal: bump receiver semaphore so the receiver kernel exits.
-    // In this benchmark we always have a completion semaphore.
-    ASSERT(sem_l1_addr != 0);
-
-    const uint64_t sem_noc = safe_get_noc_addr(rx_noc_x, rx_noc_y, sem_l1_addr, /*NOC_INDEX=*/0);
-
-    (void)fabric_set_unicast_route(mh, /*dst_dev_id=*/dst_dev_id, /*dst_mesh_id=*/dst_mesh_id);
-    header->to_noc_unicast_atomic_inc(NocUnicastAtomicIncCommandHeader(sem_noc, /*inc=*/1));
-
-    sender.wait_for_empty_write_slot();
-    sender.send_payload_flush_non_blocking_from_address((uint32_t)header, sizeof(PACKET_HEADER_TYPE));
-
     sender.close();
 }
