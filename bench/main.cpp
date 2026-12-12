@@ -19,7 +19,7 @@ void measure(dist::MeshDevice &mesh, uint32_t bytes, uint32_t page, int samples,
     auto input = make(), output = make();
     const bool resident = cols == 1;
     const dist::MeshCoordinate src(from / cols, from % cols), dst((1 - from) / cols, (1 - from) % cols);
-    txccl::Transfer send(input, output, from, 1 - from, resident);
+    txccl::Channel channel(from, 1 - from, resident);
     std::vector<uint32_t> expected(bytes / 4), actual(bytes / 4);
     for (int i = -2; i < samples; ++i) {
         std::iota(expected.begin(), expected.end(), (i + 3) * 0x9e3779b9u);
@@ -28,7 +28,9 @@ void measure(dist::MeshDevice &mesh, uint32_t bytes, uint32_t page, int samples,
         else
             dist::WriteShard(queue, input, expected, src, true);
         const auto start = Clock::now();
-        send.run();
+        channel.recv(output);
+        channel.send(input);
+        channel.wait();
         const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
         if (resident)
             tt::tt_metal::detail::ReadFromBuffer(*output->get_device_buffer(dst), actual);
@@ -38,7 +40,7 @@ void measure(dist::MeshDevice &mesh, uint32_t bytes, uint32_t page, int samples,
             throw std::runtime_error("destination mismatch");
         if (i >= 0)
             std::cout << (from == 0 ? "txccl," : "reverse,") << bytes << ',' << page << ',' << i << ',' << ns
-                      << ',' << send.link_count() << std::endl;
+                      << ',' << channel.link_count() << std::endl;
     }
 }
 
