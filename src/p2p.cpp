@@ -1,3 +1,5 @@
+#include <cstdlib>
+#include <string_view>
 #include <algorithm>
 #include "p2p.hpp"
 #include <stdexcept>
@@ -61,7 +63,9 @@ Transfer::Transfer(std::shared_ptr<dist::MeshBuffer> input, std::shared_ptr<dist
     const size_t axis = src[0] == dst[0] ? 1 : 0;
     const bool local = mesh.get_device(src[0], src[1])->is_mmio_capable() &&
                        mesh.get_device(dst[0], dst[1])->is_mmio_capable();
-    const auto available = local ? links.size() : fabric::experimental::get_number_of_available_routing_planes(
+    const char *mode = std::getenv("TT_METAL_SLOW_DISPATCH_MODE");
+    const bool slow = mode && std::string_view(mode) == "1";
+    const auto available = (local || slow) ? links.size() : fabric::experimental::get_number_of_available_routing_planes(
         mesh, axis, src[1 - axis]);
     links_ = std::min<uint32_t>(pages, std::min(links.size(), available));
     if (!links_ || links_ > mesh.compute_with_storage_grid_size().x)
