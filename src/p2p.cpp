@@ -30,7 +30,7 @@ Transfer::Transfer(std::shared_ptr<dist::MeshBuffer> input, std::shared_ptr<dist
     if (mesh.shape().dims() != 2 || mesh.shape().mesh_size() < 2 || fabric::GetFabricConfig() != fabric::FabricConfig::FABRIC_2D)
         throw std::invalid_argument("requires at least two ranks in FABRIC_2D");
     const uint32_t page = input_->page_size();
-    if (!page || page % 64 || page > fabric::get_tt_fabric_max_payload_size_bytes() ||
+    if (!page || page % 64 || page > 32768 || fabric::get_tt_fabric_max_payload_size_bytes() < 4096 ||
         page != output_->page_size() || !input_->device_local_size() || input_->device_local_size() % page ||
         output_->device_local_size() != input_->device_local_size())
         throw std::invalid_argument("expected matching whole, 64-byte aligned Fabric pages");

@@ -69,21 +69,19 @@ void kernel_main() {
         cb_wait_front(CB_ID, 1);
         const uint32_t src_l1_addr = get_read_ptr(CB_ID);
 
-        // Pace transmissions so we don’t overrun the fabric send queue.
-        sender.wait_for_empty_write_slot();
-
-        // Compute destination NOC address (DRAM or L1 interleaved)
-        uint64_t dest_noc_addr = dst_acc.get_noc_addr(/*page_id=*/i, /*offset=*/0, /*noc=*/0);
-
-        // Build the NOC header for this page
-        header->to_noc_unicast_write(NocUnicastCommandHeader{dest_noc_addr}, PAGE_SIZE);
-
-        // TEMP (2D API): payload then header. Will be a single call after uplift
-        // 1) send payload (no header)
-        sender.send_payload_without_header_non_blocking_from_address(src_l1_addr, PAGE_SIZE);
-        // 2) send header (completes the packet)
-        sender.send_payload_blocking_from_address((uint32_t)header, sizeof(PACKET_HEADER_TYPE));
-
+        // TXCCL: keep the DRAM page layout, splitting large pages into
+        // aligned packets. A local flush protects both header and CB reuse
+        // without waiting for a round trip for every packet.
+        constexpr uint32_t packet = 4096;
+        const uint64_t base = dst_acc.get_noc_addr(i, 0, 0);
+        for (uint32_t offset = 0; offset < PAGE_SIZE; offset += packet) {
+            const uint32_t remaining = PAGE_SIZE - offset;
+            const uint32_t bytes = remaining < packet ? remaining : packet;
+            sender.wait_for_empty_write_slot();
+            header->to_noc_unicast_write(NocUnicastCommandHeader{base + offset}, bytes);
+            sender.send_payload_without_header_non_blocking_from_address(src_l1_addr + offset, bytes);
+            sender.send_payload_flush_blocking_from_address((uint32_t)header, sizeof(PACKET_HEADER_TYPE));
+        }
         cb_pop_front(CB_ID, 1);
     }
 
