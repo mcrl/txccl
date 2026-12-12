@@ -1,0 +1,39 @@
+#include "p2p.hpp"
+#include <tt-metalium/experimental/fabric/fabric.hpp>
+#include <tt-metalium/mesh_device.hpp>
+#include <chrono>
+#include <iostream>
+#include <numeric>
+
+namespace dist = txccl::dist;
+using Clock = std::chrono::steady_clock;
+
+void measure(dist::MeshDevice& mesh, uint32_t bytes, uint32_t page, int samples, unsigned from) {
+    auto& queue = mesh.mesh_command_queue();
+    dist::DeviceLocalBufferConfig config{.page_size = page, .buffer_type = tt::tt_metal::BufferType::DRAM};
+    auto make = [&] { return dist::MeshBuffer::create(dist::ReplicatedBufferConfig{.size = bytes}, config, &mesh); };
+    auto input = make(), output = make();
+    txccl::Transfer send(input, output, from);
+    std::vector<uint32_t> expected(bytes / 4), actual(bytes / 4);
+    for (int i = -2; i < samples; ++i) {
+        std::iota(expected.begin(), expected.end(), (i + 3) * 0x9e3779b9u);
+        dist::WriteShard(queue, input, expected, dist::MeshCoordinate(0, from), true);
+        const auto start = Clock::now();
+        send.run();
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
+        dist::ReadShard(queue, actual, output, dist::MeshCoordinate(0, 1 - from), true);
+        if (expected != actual) throw std::runtime_error("destination mismatch");
+        if (i >= 0) std::cout << "txccl," << bytes << ',' << page << ',' << i << ',' << ns << ',' << std::endl;
+    }
+}
+
+int main(int argc, char** argv) {
+    const uint32_t page = argc > 1 ? std::stoul(argv[1]) : 4096;
+    const int count = argc > 2 ? std::stoi(argv[2]) : 7;
+    const unsigned from = argc > 3 ? std::stoul(argv[3]) : 0;
+    tt::tt_fabric::SetFabricConfig(tt::tt_fabric::FabricConfig::FABRIC_2D);
+    auto mesh = dist::MeshDevice::create(dist::MeshDeviceConfig(dist::MeshShape(2, argc > 4 ? std::stoi(argv[4]) : 2)));
+    std::cerr << "payload limit " << tt::tt_fabric::get_tt_fabric_max_payload_size_bytes() << std::endl;
+    for (unsigned mib : {1, 16, 256}) measure(*mesh, mib << 20, page, count, from);
+    mesh->close();
+}
