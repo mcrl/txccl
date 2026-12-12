@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "p2p.hpp"
 #include <stdexcept>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
@@ -11,16 +12,21 @@ using namespace tt::tt_metal;
 namespace fabric = tt::tt_fabric;
 
 // Older Metalium releases resolve connections in the default context.
-template <class Mesh, class Prog, class Node>
-void connect(Mesh &mesh, const Node &src, const Node &dst, Prog &program, CoreCoord core,
-             std::vector<uint32_t> &args) {
-    if constexpr (requires { fabric::get_forwarding_link_indices(mesh, src, dst); }) {
-        auto links = fabric::get_forwarding_link_indices(mesh, src, dst);
-        fabric::append_fabric_connection_rt_args(mesh, src, dst, links.at(0), program, core, args);
-    } else {
-        auto links = fabric::get_forwarding_link_indices(src, dst);
-        fabric::append_fabric_connection_rt_args(src, dst, links.at(0), program, core, args);
-    }
+template <class Mesh, class Node>
+auto routes(Mesh &mesh, const Node &src, const Node &dst) {
+    if constexpr (requires { fabric::get_forwarding_link_indices(mesh, src, dst); })
+        return fabric::get_forwarding_link_indices(mesh, src, dst);
+    else
+        return fabric::get_forwarding_link_indices(src, dst);
+}
+
+template <class Mesh, class Node>
+void connect(Mesh &mesh, const Node &src, const Node &dst, uint32_t link, Program &program,
+             tt::tt_metal::CoreCoord core, std::vector<uint32_t> &args) {
+    if constexpr (requires { fabric::get_forwarding_link_indices(mesh, src, dst); })
+        fabric::append_fabric_connection_rt_args(mesh, src, dst, link, program, core, args);
+    else
+        fabric::append_fabric_connection_rt_args(src, dst, link, program, core, args);
 }
 
 Transfer::Transfer(std::shared_ptr<dist::MeshBuffer> input, std::shared_ptr<dist::MeshBuffer> output,
@@ -48,7 +54,18 @@ Transfer::Transfer(std::shared_ptr<dist::MeshBuffer> input, std::shared_ptr<dist
     const auto cols = mesh.shape()[1];
     const dist::MeshCoordinate src(source_rank / cols, source_rank % cols);
     const dist::MeshCoordinate dst(destination_rank / cols, destination_rank % cols);
-    const CoreCoord core{0, 0};
+    const auto origin = mesh.get_fabric_node_id(src);
+    const auto target = mesh.get_fabric_node_id(dst);
+    const auto links = routes(mesh, origin, target);
+    // The route list also includes the plane occupied by remote dispatch on N300.
+    const size_t axis = src[0] == dst[0] ? 1 : 0;
+    const auto available = fabric::experimental::get_number_of_available_routing_planes(
+        mesh, axis, src[1 - axis]);
+    links_ = std::min<uint32_t>(pages, std::min(links.size(), available));
+    if (!links_ || links_ > mesh.compute_with_storage_grid_size().x)
+        throw std::runtime_error("no usable Fabric route or too few workers");
+    const tt::tt_metal::CoreCoord core{0, 0};
+    const CoreRange workers(core, {links_ - 1, 0});
     const auto xy = mesh.worker_core_from_logical_core(core);
     auto cores = CoreRangeSet(CoreRange(core, core));
     [&]<class Mesh>(Mesh &device) {
@@ -61,32 +78,36 @@ Transfer::Transfer(std::shared_ptr<dist::MeshBuffer> input, std::shared_ptr<dist
     auto wait = CreateKernel(
         rx, KERNELS "unicast_rx.cpp", core,
         DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
-    SetRuntimeArgs(rx, wait, core, {uint32_t(done_->address()), 1u});
+    SetRuntimeArgs(rx, wait, core, {uint32_t(done_->address()), links_});
     workload_.add_program(dist::MeshCoordinateRange(dst), std::move(rx));
 
     auto tx = CreateProgram();
     CircularBufferConfig cb(8 * page, {{0, tt::DataFormat::RawUInt32}});
-    CreateCircularBuffer(tx, core, cb.set_page_size(0, page));
+    CreateCircularBuffer(tx, workers, cb.set_page_size(0, page));
     std::vector<uint32_t> read, write;
     TensorAccessorArgs(*input_).append_to(read);
     read.insert(read.end(), {1, pages, page});
     TensorAccessorArgs(*output_).append_to(write);
     write.insert(write.end(), {pages, page});
-    auto reader = CreateKernel(tx, KERNELS "unicast_tx_reader_to_cb.cpp", core,
+    auto reader = CreateKernel(tx, KERNELS "unicast_tx_reader_to_cb.cpp", workers,
                                DataMovementConfig{.processor = DataMovementProcessor::RISCV_0,
                                                   .noc = NOC::RISCV_0_default,
                                                   .compile_args = read});
-    auto writer = CreateKernel(tx, KERNELS "unicast_tx_writer_cb_to_dst.cpp", core,
+    auto writer = CreateKernel(tx, KERNELS "unicast_tx_writer_cb_to_dst.cpp", workers,
                                DataMovementConfig{.processor = DataMovementProcessor::RISCV_1,
                                                   .noc = NOC::RISCV_1_default,
                                                   .compile_args = write});
-    SetRuntimeArgs(tx, reader, core, {uint32_t(input_->address())});
-    const auto target = mesh.get_fabric_node_id(dst);
-    std::vector<uint32_t> args{
-        uint32_t(output_->address()), *target.mesh_id, target.chip_id, uint32_t(xy.x), uint32_t(xy.y),
-        uint32_t(done_->address())};
-    connect(mesh, mesh.get_fabric_node_id(src), target, tx, core, args);
-    SetRuntimeArgs(tx, writer, core, args);
+    for (uint32_t lane = 0; lane < links_; ++lane) {
+        const tt::tt_metal::CoreCoord worker{lane, 0};
+        const uint32_t begin = lane * (pages / links_) + std::min(lane, pages % links_);
+        const uint32_t count = pages / links_ + (lane < pages % links_);
+        SetRuntimeArgs(tx, reader, worker, {uint32_t(input_->address()), begin, count});
+        std::vector<uint32_t> args{
+            uint32_t(output_->address()), *target.mesh_id, target.chip_id, uint32_t(xy.x), uint32_t(xy.y),
+            uint32_t(done_->address()), begin, count};
+        connect(mesh, origin, target, links[lane], tx, worker, args);
+        SetRuntimeArgs(tx, writer, worker, args);
+    }
     workload_.add_program(dist::MeshCoordinateRange(src), std::move(tx));
 }
 
