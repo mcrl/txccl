@@ -10,6 +10,7 @@ using Clock = std::chrono::steady_clock;
 
 void measure(dist::MeshDevice& mesh, uint32_t bytes, uint32_t page, int samples, unsigned from) {
     auto& queue = mesh.mesh_command_queue();
+    const auto cols = mesh.shape()[1];
     dist::DeviceLocalBufferConfig config{.page_size = page, .buffer_type = tt::tt_metal::BufferType::DRAM};
     auto make = [&] { return dist::MeshBuffer::create(dist::ReplicatedBufferConfig{.size = bytes}, config, &mesh); };
     auto input = make(), output = make();
@@ -17,11 +18,11 @@ void measure(dist::MeshDevice& mesh, uint32_t bytes, uint32_t page, int samples,
     std::vector<uint32_t> expected(bytes / 4), actual(bytes / 4);
     for (int i = -2; i < samples; ++i) {
         std::iota(expected.begin(), expected.end(), (i + 3) * 0x9e3779b9u);
-        dist::WriteShard(queue, input, expected, dist::MeshCoordinate(0, from), true);
+        dist::WriteShard(queue, input, expected, dist::MeshCoordinate(from / cols, from % cols), true);
         const auto start = Clock::now();
         send.run();
         const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
-        dist::ReadShard(queue, actual, output, dist::MeshCoordinate(0, 1 - from), true);
+        dist::ReadShard(queue, actual, output, dist::MeshCoordinate((1 - from) / cols, (1 - from) % cols), true);
         if (expected != actual) throw std::runtime_error("destination mismatch");
         if (i >= 0) std::cout << "txccl," << bytes << ',' << page << ',' << i << ',' << ns << ',' << std::endl;
     }
