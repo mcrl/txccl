@@ -1,0 +1,21 @@
+#pragma once
+#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/global_semaphore.hpp>
+
+namespace txccl {
+namespace dist = tt::tt_metal::distributed;
+
+// Reusable blocking transfer between ranks (0,0) and (0,1) on a 2D Fabric mesh.
+// Keep the mesh open and serialize calls until this object is destroyed.
+class Transfer {
+public:
+    Transfer(std::shared_ptr<dist::MeshBuffer> input, std::shared_ptr<dist::MeshBuffer> output,
+             unsigned source_column = 0);
+    void run();
+
+private:
+    std::shared_ptr<dist::MeshBuffer> input_, output_;
+    std::optional<tt::tt_metal::GlobalSemaphore> done_;
+    dist::MeshWorkload workload_;
+};
+}
